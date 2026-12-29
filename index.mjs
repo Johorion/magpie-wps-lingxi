@@ -784,6 +784,7 @@ function sanitizeSchema(node, root = node, seen = new Set()) {
   const out = {}
   const anyOf = []
   const allOf = []
+  const numericConsts = []
   for (const [key, value] of Object.entries(node)) {
     if (key === "anyOf" || key === "oneOf") {
       if (Array.isArray(value)) anyOf.push(...value)
@@ -794,7 +795,13 @@ function sanitizeSchema(node, root = node, seen = new Set()) {
       continue
     }
     if (key === "not" || key === "$defs" || key === "definitions") continue
-    if (key === "const") { out.enum = [value]; continue }
+    if (key === "const") {
+      // 上游对非字符串 enum 一律回 400 InvalidArgument（实测 integer/number/boolean
+      // 枚举都挂，string 枚举正常）。字符串 const 才转 enum；其余改写成描述文字。
+      if (typeof value === "string") out.enum = [value]
+      else numericConsts.push(value)
+      continue
+    }
     if (key === "$ref") { Object.assign(out, resolveSchemaRef(value, root, seen)); continue }
     // properties/patternProperties 是「名字到 schema」的表，本身不是 schema，别给它补 type。
     if ((key === "properties" || key === "patternProperties") && value && typeof value === "object") {
@@ -822,6 +829,19 @@ function sanitizeSchema(node, root = node, seen = new Set()) {
   if (merged.type === "null") delete merged.type
   // 上游要求每个 schema 都带 type：空的、只有 description 的、只有 enum 的都会回 AIError。
   if (!merged.type) merged.type = inferSchemaType(merged)
+
+  // 数值/布尔 enum（含 anyOf 分支带进来的、const 转出来的）会让上游整轮 400 InvalidArgument。
+  // 退化成 description 里的候选值提示，保留 type 约束：宁可参数放宽，也别让整条请求失败。
+  if (Array.isArray(merged.enum) && (merged.enum.length === 0 || merged.enum.some((item) => typeof item !== "string"))) {
+    if (merged.enum.length) {
+      const options = merged.enum.map((item) => JSON.stringify(item)).join(" / ")
+      merged.description = `${merged.description ? `${merged.description} ` : ""}(可选值: ${options})`
+    }
+    delete merged.enum
+  }
+  if (numericConsts.length) {
+    merged.description = `${merged.description ? `${merged.description} ` : ""}(固定值: ${numericConsts.map((item) => JSON.stringify(item)).join(" / ")})`
+  }
   return merged
 }
 
