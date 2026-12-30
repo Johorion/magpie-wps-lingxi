@@ -20,6 +20,15 @@ Claude Code、Codex、Cursor 等任何支持 OpenAI 格式的客户端。
 
 ---
 
+## 📌 登录什么、怎么登录、存哪里、有哪些模型
+
+- **登录什么**：WPS 灵犀账号的网页会话（`wps_sid` Cookie），用于换取智点并调用客户端同款模型；不保存密码，也不登录灵犀之外的其它服务。
+- **怎么登录**：`magpie plugin login wps-lingxi`，三条路——浏览器登录（默认）、导入本机灵犀客户端登录态（Windows）、粘贴 `wps_sid` / 整段 Cookie 兜底；详见[登录与使用](#-登录与使用)。
+- **登录信息存哪里**：由 magpie 保存在配置目录（`~/.config/magpie` 或 `$XDG_CONFIG_HOME/magpie`）的 `plugin-auth.json`（权限 600，格式与 OpenCode 的 `auth.json` 相同）；本插件只保留 `wps_sid` 与 `uid` 两个键，不写额外的凭据文件。
+- **有哪些模型**：登录后取客户端 `GET /api/aioffice/v1/sessions/plans` 的 `data.models`（带倍率与推理档位，随账号/套餐变化）；未登录或目录不可用时的 11 个兜底模型：`deepseek-v4.1-flash`、`deepseek-v4-flash-0731`、`deepseek-v4-pro-0813`、`kimi-k3`、`GLM-5.3`、`GLM-5.3-Flash`、`qwen3.8_max`、`qwen3.8_flash`、`minimax_m3`、`doubao_seed_2_1_pro_260628`、`mimo-v2.6-pro`。
+
+---
+
 ## 🌟 核心特性
 
 - 🖥 **桌面客户端主通路**
