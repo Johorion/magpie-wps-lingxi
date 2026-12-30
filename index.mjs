@@ -2835,7 +2835,7 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
 
           // 路由页和额度面板要的是“窗口”（总额/剩余/已用/重置时间），
           // 只给 balance 字符串会被当成“剩余额度未知”。
-          // used 必须是有限数字：有总额/已用时给百分比，钱包型（没有总额）给 0。
+          // used 必须是有限数字：有总额/已用时给百分比；没有总额时归零给 100，正余额用钱包窗口。
           const hasQuota = totalValue > 0 && totalConsumed !== null
           const usedPct = hasQuota ? Math.max(0, Math.min(100, (totalConsumed / totalValue) * 100)) : 0
 
@@ -2852,20 +2852,38 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               aside: true,
             })
           }
-          windows.push({
-            name: "智点",
-            used: usedPct,
-            remaining: totalBalance,
-            ...(hasQuota ? { amount: totalConsumed, limit: totalValue } : {}),
-            display: hasQuota
-              ? `${totalBalance.toLocaleString()} / ${totalValue.toLocaleString()} 智点`
-              : `${totalBalance.toLocaleString()} 智点`,
-            unit: "智点",
-            // 顶层 until 仅用于展示；路由读取窗口的 runsOutAt/runsOut。
-            ...(earliestBatch && totalBalance > 0
-              ? { runsOutAt: toIso(earliestBatch.earliest), runsOut: Math.min(earliestBatch.balance, totalBalance) }
-              : {}),
-          })
+          // 有总额/已用时是占比窗口；没有总额时是钱包，必须用 balance 表示，
+          // 不能再塞 used: 0 —— 否则 magpie 会把它当成「已用 0% / 剩余 100%」。
+          const creditWindow = hasQuota
+            ? {
+                name: "智点",
+                used: usedPct,
+                amount: totalConsumed,
+                limit: totalValue,
+                display: `${totalBalance.toLocaleString()} / ${totalValue.toLocaleString()} 智点`,
+                unit: "智点",
+              }
+            : totalBalance <= 0
+              ? {
+                  // 没有总额信息但智点已归零：明确报已用 100%，让卡片/路由组显示 0% 剩余
+                  name: "智点",
+                  used: 100,
+                  display: `${totalBalance.toLocaleString()} 智点`,
+                  unit: "智点",
+                }
+              : {
+                  name: "智点",
+                  balance: totalBalance,
+                  balanceText: `${totalBalance.toLocaleString()} 智点`,
+                  display: `${totalBalance.toLocaleString()} 智点`,
+                  unit: "智点",
+                }
+          // 顶层 until 仅用于展示；路由读取窗口的 runsOutAt/runsOut。
+          if (earliestBatch && totalBalance > 0) {
+            creditWindow.runsOutAt = toIso(earliestBatch.earliest)
+            creditWindow.runsOut = Math.min(earliestBatch.balance, totalBalance)
+          }
+          windows.push(creditWindow)
 
           return {
             plan: "WPS 灵犀",

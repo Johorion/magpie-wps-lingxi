@@ -40,7 +40,7 @@ Claude Code、Codex、Cursor 等任何支持 OpenAI 格式的客户端。
   WS `user.input` → 建群 → 解散）。干净账号实测三任务一次签到全部翻转领取。
 - 📊 **智点额度 (`auth.usage`)**  
   `GET /api/public/v1/credits/balance`：`total_balance` 为剩余，`bonus_summary.total_value/total_consumed`
-  给已用比例；钱包型账号（没有总额）也返回有限 `used`，不会从路由里消失。
+  给已用比例；钱包型账号（没有总额）余额归零时报已用 100%，有余额时用 `balance` 钱包窗口，不会从路由里消失。
 - ⏳ **临时积分（快到期的那部分）**  
   赠送批次按 `expire_time` 分档：**15 天内到期**的单独显示成「临时积分」窗口，
   带余额和到期日（判据与 jet 插件一致；`MAGPIE_LINGXI_TEMP_DAYS` 可改天数）。
@@ -87,7 +87,7 @@ Claude Code、Codex、Cursor 等任何支持 OpenAI 格式的客户端。
 | 流式帧 | ✅ | `choices[].text` / `reasoning_content` / `tool_calls` / `finish_reason`，`code != Success` 即报错 |
 | 用量 | ✅ | `usage` 原样带回；`cached_tokens` / `reasoning_tokens` 归一成 OpenAI 形状 |
 | 会话缓存 | ✅ | 按对话 ID 隔离并缓存 1 小时；缺少 ID 时每次新建 run；过期会话重建一次 |
-| 额度 | ✅ | `credits/balance`：`total_balance` + `bonus_summary` 算已用；钱包型也给有限 `used` |
+| 额度 | ✅ | `credits/balance`：`total_balance` + `bonus_summary` 算已用；无总额时余额归零报已用 100%，正余额用钱包窗口 |
 | 签到 | ✅ | `tasks` + `tasks/{key}/claim`；已领返回 `done` |
 | 多账号 | ✅ | 按 `uid` 区分（无 uid 用 sid 尾部），不互相覆盖 |
 | 错误语义 | ✅ | `InvalidArgument` / 审核拦截 → 400；`PermissionDenied` → 403，纯文本默认尝试回退，工具请求默认保留 403 |
