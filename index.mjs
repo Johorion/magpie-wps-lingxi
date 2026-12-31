@@ -1050,6 +1050,16 @@ function isInvalidArgument(error) {
     String(error?.upstreamCode || "").toLowerCase() === "invalidargument"
 }
 
+// 明确的鉴权失败：优先看结构化 upstreamCode，没有错误码时才按窄文案匹配。
+// 不使用泛泛的「登录」「cookie」「sid」，避免把智点耗尽等业务 403 误判成登录失效。
+const AUTH_FAILURE_CODES = new Set(["userunauthorized", "unauthorized"])
+const AUTH_FAILURE_TEXT = /userunauthorized|unauthor|登录态失效|凭据失效|credential.*invalid/i
+function isExplicitAuthFailure(error) {
+  const upstreamCode = String(error?.upstreamCode || "").trim()
+  if (upstreamCode) return AUTH_FAILURE_CODES.has(upstreamCode.toLowerCase())
+  return AUTH_FAILURE_TEXT.test(String(error?.message || ""))
+}
+
 function chatErrorCode(error) {
   if (["invalid_request", "unsupported_request", "tool_call_protocol_error"].includes(error?.code)) return error.code
   if (isAuditError(error)) return "audit_blocked"
@@ -1072,7 +1082,8 @@ async function postJson(url, cookie, base, body, signal, extra = {}) {
     const detail = envelopeError(payload) || textOfPayload(payload) || text.slice(0, 200)
     const upstreamCode = upstreamErrorCode(payload)
     const planeDenied = response.status === 403 && upstreamCode.toLowerCase() === "permissiondenied"
-    const hint = !isAuditError(payload) && !planeDenied && (response.status === 401 || response.status === 403) ? "（WPS 登录态可能已失效，请重新粘贴 Cookie）" : ""
+    // 403 也可能是智点额度已用完等业务限制，只有 401 才提示登录态。
+    const hint = !isAuditError(payload) && !planeDenied && response.status === 401 ? "（WPS 登录态可能已失效，请重新粘贴 Cookie）" : ""
     const error = new Error(`WPS 灵犀上游返回 ${response.status}${hint}${detail ? `：${detail}` : ""}`)
     error.status = response.status
     if (upstreamCode) error.upstreamCode = upstreamCode
@@ -1478,17 +1489,19 @@ async function requestAgent(cookie, run, payload, signal, clientType) {
 }
 
 // 审核拦截和明确的 InvalidArgument 保留请求级 400；PermissionDenied 保留 403。
-// 其余沿用既有的模型/参数错误 404、登录失效 401 映射。
-// 只有明确的鉴权失败才给 401（否则会把账号标成未登录、从路由里摘掉）。
+// 其余沿用既有的模型/参数错误 404 映射。
+// 401 按状态保留为 401；403 只有明确的鉴权失败才映射为 401，否则保持 403
+// （否则会把额度耗尽等业务限制当成未登录、从路由里摘掉）。
 function chatErrorStatus(error) {
   if (error?.code === "invalid_request" || error?.code === "unsupported_request") return 400
   if (isAuditError(error)) return 400
   if (isPermissionDenied(error)) return 403
   if (isInvalidArgument(error)) return 400
   const status = Number(error?.status) || 0
-  const text = String(error?.message || "")
-  if (status === 401 || status === 403) {
-    return /unauthor|登录|凭据|credential|cookie|sid/i.test(text) ? 401 : 404
+  if (status === 401) return 401
+  if (status === 403) {
+    // 只有明确的鉴权失败才算登录失效；「智点额度已用完」等 403 保持原状态码。
+    return isExplicitAuthFailure(error) ? 401 : 403
   }
   if (status === 400 || status === 404 || status === 422) return 404
   return status >= 500 ? status : 502
@@ -3167,4 +3180,6 @@ export const _internal = {
   parseToolCalls,
   toolsToPrompt,
   toolCallsToText,
+  chatErrorStatus,
+  isExplicitAuthFailure,
 }
