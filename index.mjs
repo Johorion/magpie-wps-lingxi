@@ -1050,6 +1050,16 @@ function isInvalidArgument(error) {
     String(error?.upstreamCode || "").toLowerCase() === "invalidargument"
 }
 
+// 明确的鉴权失败：优先看结构化 upstreamCode，没有错误码时才按窄文案匹配。
+// 不使用泛泛的「登录」「cookie」「sid」，避免把智点耗尽等业务 403 误判成登录失效。
+const AUTH_FAILURE_CODES = new Set(["userunauthorized", "unauthorized"])
+const AUTH_FAILURE_TEXT = /userunauthorized|unauthor|登录态失效|凭据失效|credential.*invalid/i
+function isExplicitAuthFailure(error) {
+  const upstreamCode = String(error?.upstreamCode || "").trim()
+  if (upstreamCode) return AUTH_FAILURE_CODES.has(upstreamCode.toLowerCase())
+  return AUTH_FAILURE_TEXT.test(String(error?.message || ""))
+}
+
 function chatErrorCode(error) {
   if (["invalid_request", "unsupported_request", "tool_call_protocol_error"].includes(error?.code)) return error.code
   if (isAuditError(error)) return "audit_blocked"
@@ -1072,7 +1082,8 @@ async function postJson(url, cookie, base, body, signal, extra = {}) {
     const detail = envelopeError(payload) || textOfPayload(payload) || text.slice(0, 200)
     const upstreamCode = upstreamErrorCode(payload)
     const planeDenied = response.status === 403 && upstreamCode.toLowerCase() === "permissiondenied"
-    const hint = !isAuditError(payload) && !planeDenied && (response.status === 401 || response.status === 403) ? "（WPS 登录态可能已失效，请重新粘贴 Cookie）" : ""
+    // 403 也可能是智点额度已用完等业务限制，只有 401 才提示登录态。
+    const hint = !isAuditError(payload) && !planeDenied && response.status === 401 ? "（WPS 登录态可能已失效，请重新粘贴 Cookie）" : ""
     const error = new Error(`WPS 灵犀上游返回 ${response.status}${hint}${detail ? `：${detail}` : ""}`)
     error.status = response.status
     if (upstreamCode) error.upstreamCode = upstreamCode
@@ -1478,20 +1489,29 @@ async function requestAgent(cookie, run, payload, signal, clientType) {
 }
 
 // 审核拦截和明确的 InvalidArgument 保留请求级 400；PermissionDenied 保留 403。
-// 其余沿用既有的模型/参数错误 404、登录失效 401 映射。
-// 只有明确的鉴权失败才给 401（否则会把账号标成未登录、从路由里摘掉）。
+// 其余沿用既有的模型/参数错误 404 映射。
+// 401 按状态保留为 401；403 只有明确的鉴权失败才映射为 401，否则保持 403
+// （否则会把额度耗尽等业务限制当成未登录、从路由里摘掉）。
 function chatErrorStatus(error) {
   if (error?.code === "invalid_request" || error?.code === "unsupported_request") return 400
   if (isAuditError(error)) return 400
   if (isPermissionDenied(error)) return 403
   if (isInvalidArgument(error)) return 400
   const status = Number(error?.status) || 0
-  const text = String(error?.message || "")
-  if (status === 401 || status === 403) {
-    return /unauthor|登录|凭据|credential|cookie|sid/i.test(text) ? 401 : 404
+  if (status === 401) return 401
+  if (status === 403) {
+    // 只有明确的鉴权失败才算登录失效；「智点额度已用完」等 403 保持原状态码。
+    return isExplicitAuthFailure(error) ? 401 : 403
   }
   if (status === 400 || status === 404 || status === 422) return 404
   return status >= 500 ? status : 502
+}
+
+// X-Magpie-Sign-In 的值：只有映射为 401 且不是明确鉴权失败的错误才带 kept，
+// 避免宿主把仍有登录态的账号标成失效；403 业务限制保持原状态，不带该头。
+// 流式响应已以 200 发出，SSE 错误帧无法再补这个头。
+function signInHintForError(error) {
+  return chatErrorStatus(error) === 401 && !isExplicitAuthFailure(error) ? "kept" : ""
 }
 
 function coworkWebUnsupportedReason(body) {
@@ -1705,7 +1725,7 @@ async function coworkWebChat({ cookie, base, body, stream, requestedModel, signa
       agent_version: 2,
     })
   } catch (error) {
-    return errorResponse(error?.message || String(error), chatErrorStatus(error), chatErrorCode(error))
+    return errorResponse(error?.message || String(error), chatErrorStatus(error), chatErrorCode(error), signInHintForError(error))
   }
 
   const id = `chatcmpl-lingxi-${Date.now()}-${++coworkResponseSequence}`
@@ -1849,6 +1869,7 @@ async function coworkWebChat({ cookie, base, body, stream, requestedModel, signa
     }
   }
 
+  // 流式错误只能走 SSE error 帧：响应已以 200 发出，无法再设置 X-Magpie-Sign-In。
   if (stream) {
     const streamBody = new ReadableStream({
       async start(controller) {
@@ -1867,7 +1888,7 @@ async function coworkWebChat({ cookie, base, body, stream, requestedModel, signa
   }
 
   await done
-  if (webError) return errorResponse(webError.message, chatErrorStatus(webError), chatErrorCode(webError))
+  if (webError) return errorResponse(webError.message, chatErrorStatus(webError), chatErrorCode(webError), signInHintForError(webError))
   const { text: cleanText, calls } = parseToolCalls(content, tools)
   if (requireToolCall && !calls.length) {
     return errorResponse("cowork_web 未按要求返回有效工具调用", 502, "tool_call_protocol_error")
@@ -1928,13 +1949,14 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
       return new Response(JSON.stringify(folded), { headers: { "Content-Type": "application/json" } })
     } catch (error) {
       signal?.throwIfAborted()
-      return errorResponse(error.message, chatErrorStatus(error), chatErrorCode(error))
+      return errorResponse(error.message, chatErrorStatus(error), chatErrorCode(error), signInHintForError(error))
     }
   }
 
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let sawError = false
+  // 流式错误只能走 SSE error 帧：响应已以 200 发出，无法再设置 X-Magpie-Sign-In。
   const fail = (controller, error) => {
     if (sawError) return
     sawError = true
@@ -2810,7 +2832,20 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
           const res = await fetch(`${base}/api/public/v1/credits/balance`, { headers: basicHeaders(cookie, base) })
 
           if (res.status === 401 || res.status === 403) {
-            return { error: "登录态失效，请重新登录", signIn: "expired" }
+            // 额度接口 403 可能表示智点已用完；用不缓存的 profile 复核登录态，避免误标 lapsed。
+            try {
+              await fetchProfileForRefresh(cookie, base)
+            } catch (error) {
+              if (error?.status === 401 || error?.status === 403) {
+                return { error: "登录态失效，请重新登录", signIn: "expired" }
+              }
+              // 网络/5xx/响应格式异常不能证明 Cookie 失效：保留登录态，只上报额度查询失败。
+              return {
+                error: `智点额度查询返回 HTTP ${res.status}；登录态复核暂时失败：${error?.message || error}`,
+                signIn: "kept",
+              }
+            }
+            return { error: `智点额度查询返回 HTTP ${res.status}`, signIn: "kept" }
           }
 
           if (!res.ok) throw new Error(`Credit query failed: HTTP ${res.status}`)
@@ -2818,30 +2853,60 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
           if (!creditResult.data) throw new Error("Missing upstream credit data")
           const data = creditResult.data
           const totalBalance = Number(data.total_balance ?? data.balance ?? 0)
-          const summary = data.bonus_summary || {}
-          const totalValue = Number(summary.total_value ?? 0)
-          const totalConsumed = summary.total_consumed == null ? null : Number(summary.total_consumed)
-          if (![totalBalance, totalValue].every(Number.isFinite) || totalBalance < 0 || totalValue < 0 ||
-              (totalConsumed !== null && (!Number.isFinite(totalConsumed) || totalConsumed < 0))) {
+          const bonusSummary = data.bonus_summary || {}
+          const purchasedSummary = data.purchased_summary || {}
+          const bonusItems = data.bonus_credits || bonusSummary.items || []
+          const purchasedItems = data.purchased_credits || purchasedSummary.items || []
+          const sumBalances = (items) => (Array.isArray(items) ? items : []).reduce((n, item) => {
+            const b = Number(item?.balance ?? 0)
+            return Number.isFinite(b) && b > 0 ? n + b : n
+          }, 0)
+          // 余额接口实际按来源分桶：bonus（签到/任务/活动/首购加赠）、
+          // purchased（付费加量包，购买起 372 天）、contract（订阅套餐，31 天周期）、
+          // vip_365（VIP 365）。旧实现只读 bonus_summary，会把加量包/套餐余额
+          // 算进 total_balance 却漏出分母，或完全看不到这些来源。
+          const totalBonus = data.total_bonus == null ? sumBalances(bonusItems) : Number(data.total_bonus)
+          const totalPurchased = data.total_purchased == null ? sumBalances(purchasedItems) : Number(data.total_purchased)
+          const totalContract = Number(data.total_contract ?? 0)
+          const totalVip365 = Number(data.total_vip_365 ?? 0)
+          const bonusValue = Number(bonusSummary.total_value ?? 0)
+          const purchasedValue = Number(purchasedSummary.total_value ?? 0)
+          const bonusConsumed = bonusSummary.total_consumed == null
+            ? (bonusValue === 0 ? 0 : null)
+            : Number(bonusSummary.total_consumed)
+          const purchasedConsumed = purchasedSummary.total_consumed == null
+            ? (purchasedValue === 0 ? 0 : null)
+            : Number(purchasedSummary.total_consumed)
+          if (![totalBalance, totalBonus, totalPurchased, totalContract, totalVip365, bonusValue, purchasedValue].every(Number.isFinite) ||
+              totalBalance < 0 || totalBonus < 0 || totalPurchased < 0 || totalContract < 0 || totalVip365 < 0 ||
+              bonusValue < 0 || purchasedValue < 0 ||
+              (bonusConsumed !== null && (!Number.isFinite(bonusConsumed) || bonusConsumed < 0)) ||
+              (purchasedConsumed !== null && (!Number.isFinite(purchasedConsumed) || purchasedConsumed < 0))) {
             throw new Error("Invalid upstream credit values")
           }
 
           const nowMs = Date.now()
-          const bonusItems = data.bonus_credits || data.bonus_summary?.items || []
+          const allItems = [...(Array.isArray(bonusItems) ? bonusItems : []), ...(Array.isArray(purchasedItems) ? purchasedItems : [])]
           // 路由只报告实际在最早到期时失效的批次金额，不把后续批次混进来。
-          const allExpiring = summarizeExpiring(bonusItems, nowMs, 0)
+          const allExpiring = summarizeExpiring(allItems, nowMs, 0)
           const earliestBatch = allExpiring.batches[0]
           const earliestExpire = earliestBatch?.earliest || ""
 
           // 路由页和额度面板要的是“窗口”（总额/剩余/已用/重置时间），
           // 只给 balance 字符串会被当成“剩余额度未知”。
-          // used 必须是有限数字：有总额/已用时给百分比，钱包型（没有总额）给 0。
-          const hasQuota = totalValue > 0 && totalConsumed !== null
-          const usedPct = hasQuota ? Math.max(0, Math.min(100, (totalConsumed / totalValue) * 100)) : 0
+          // used 必须是有限数字：赠送+加量包两桶的总额/已用都齐全、且没有
+          // 口径未知的套餐/VIP 365 余额时，才按真实占比给百分比；否则归零给 100
+          // （余额为 0）或用钱包窗口（正余额），避免拿赠送桶的分母去套全部余额。
+          const knownValue = bonusValue + purchasedValue
+          const knownConsumed = (bonusConsumed ?? 0) + (purchasedConsumed ?? 0)
+          const hasQuota = knownValue > 0 && bonusConsumed !== null && purchasedConsumed !== null &&
+            totalContract <= 0 && totalVip365 <= 0 &&
+            (totalBonus <= 0 || bonusValue > 0) && (totalPurchased <= 0 || purchasedValue > 0)
+          const usedPct = hasQuota ? Math.max(0, Math.min(100, (knownConsumed / knownValue) * 100)) : 0
 
-          // 临时积分：15 天内到期的赠送批次（与 jet 插件同一判据）。
+          // 临时积分：15 天内到期的赠送/加量包批次（与 jet 插件同一判据）。
           // 不同到期日分开显示；这些额度已包含在总智点里，只作展示避免重复路由。
-          const expiring = summarizeExpiring(bonusItems, nowMs)
+          const expiring = summarizeExpiring(allItems, nowMs)
 
           const windows = []
           for (const batch of expiring.batches) {
@@ -2850,22 +2915,92 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               display: `${batch.balance.toLocaleString()} 智点 · ${creditDateLabel(batch.earliest)} 到期`,
               unit: "智点",
               aside: true,
+              runsOutAt: toIso(batch.earliest),
+              runsOut: batch.balance,
             })
           }
-          windows.push({
-            name: "智点",
-            used: usedPct,
-            remaining: totalBalance,
-            ...(hasQuota ? { amount: totalConsumed, limit: totalValue } : {}),
-            display: hasQuota
-              ? `${totalBalance.toLocaleString()} / ${totalValue.toLocaleString()} 智点`
-              : `${totalBalance.toLocaleString()} 智点`,
-            unit: "智点",
-            // 顶层 until 仅用于展示；路由读取窗口的 runsOutAt/runsOut。
-            ...(earliestBatch && totalBalance > 0
-              ? { runsOutAt: toIso(earliestBatch.earliest), runsOut: Math.min(earliestBatch.balance, totalBalance) }
-              : {}),
-          })
+          // 有总额/已用时是占比窗口；没有总额时是钱包，必须用 balance 表示，
+          // 不能再塞 used: 0 —— 否则 magpie 会把它当成「已用 0% / 剩余 100%」。
+          const creditWindow = hasQuota
+            ? {
+                name: "智点",
+                used: usedPct,
+                amount: knownConsumed,
+                limit: knownValue,
+                display: `${totalBalance.toLocaleString()} / ${knownValue.toLocaleString()} 智点`,
+                unit: "智点",
+              }
+            : totalBalance <= 0
+              ? {
+                  // 没有总额信息但智点已归零：明确报已用 100%，让卡片/路由组显示 0% 剩余
+                  name: "智点",
+                  used: 100,
+                  display: `${totalBalance.toLocaleString()} 智点`,
+                  unit: "智点",
+                }
+              : {
+                  name: "智点",
+                  balance: totalBalance,
+                  balanceText: `${totalBalance.toLocaleString()} 智点`,
+                  display: `${totalBalance.toLocaleString()} 智点`,
+                  unit: "智点",
+                }
+          // 顶层 until 仅用于展示；路由读取窗口的 runsOutAt/runsOut。
+          if (earliestBatch && totalBalance > 0) {
+            creditWindow.runsOutAt = toIso(earliestBatch.earliest)
+            creditWindow.runsOut = Math.min(earliestBatch.balance, totalBalance)
+          }
+          windows.push(creditWindow)
+
+          // 分来源余额行（aside，只展示，不参与路由/聚合，避免重复计额度）。
+          // 这些行都有真实余额字段作依据；套餐/VIP 365 的到期时间接口没有给出，
+          // 不编造时间字段。
+          const bonusBatches = summarizeExpiring(bonusItems, nowMs, 0)
+          if (totalBonus > 0) {
+            const row = {
+              name: "赠送智点",
+              display: `${totalBonus.toLocaleString()} 智点（签到/任务/活动等赠送）`,
+              unit: "智点",
+              aside: true,
+            }
+            const batch = bonusBatches.batches[0]
+            if (batch) {
+              row.runsOutAt = toIso(batch.earliest)
+              row.runsOut = Math.min(batch.balance, totalBonus)
+            }
+            windows.push(row)
+          }
+          const purchasedBatches = summarizeExpiring(purchasedItems, nowMs, 0)
+          if (totalPurchased > 0) {
+            const row = {
+              name: "加量包",
+              display: `${totalPurchased.toLocaleString()} 智点（付费加量包，购买起 372 天有效）`,
+              unit: "智点",
+              aside: true,
+            }
+            const batch = purchasedBatches.batches[0]
+            if (batch) {
+              row.runsOutAt = toIso(batch.earliest)
+              row.runsOut = Math.min(batch.balance, totalPurchased)
+            }
+            windows.push(row)
+          }
+          if (totalContract > 0) {
+            windows.push({
+              name: "套餐智点",
+              display: `${totalContract.toLocaleString()} 智点（订阅套餐按 31 天周期发放）`,
+              unit: "智点",
+              aside: true,
+            })
+          }
+          if (totalVip365 > 0) {
+            windows.push({
+              name: "VIP 365 智点",
+              display: `${totalVip365.toLocaleString()} 智点`,
+              unit: "智点",
+              aside: true,
+            })
+          }
 
           return {
             plan: "WPS 灵犀",
@@ -2873,7 +3008,6 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
             balance: `${totalBalance.toLocaleString()} 智点`,
             windows,
             until: toIso(earliestExpire),
-            signIn: "kept",
           }
         } catch (e) {
           return { error: e.message, signIn: "kept" }
@@ -2891,9 +3025,11 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
             const cookie = resolveCookie(auth)
             const signal = init.signal ?? (input instanceof Request ? input.signal : undefined)
             signal?.throwIfAborted()
-            const errorResponse = (message, status = 502, code = "upstream_error") => new Response(
+            // 非流式错误响应可带 X-Magpie-Sign-In，告诉宿主这次错误对登录态意味着什么。
+            // 流式响应一旦以 200 发出，SSE 错误帧无法再改响应头（见 agentChat 的 fail）。
+            const errorResponse = (message, status = 502, code = "upstream_error", signIn = "") => new Response(
               JSON.stringify({ error: { message, type: "upstream_error", code } }),
-              { status, headers: { "Content-Type": "application/json" } }
+              { status, headers: { "Content-Type": "application/json", ...(signIn ? { "X-Magpie-Sign-In": signIn } : {}) } }
             )
 
             if (!cookie) {
@@ -2937,7 +3073,9 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               }
             } catch (error) {
               signal?.throwIfAborted()
-              return errorResponse(error?.message || String(error), chatErrorStatus(error), chatErrorCode(error))
+              const status = chatErrorStatus(error)
+              const signIn = signInHintForError(error)
+              return errorResponse(error?.message || String(error), status, chatErrorCode(error), signIn)
             }
           },
         }
@@ -3149,4 +3287,7 @@ export const _internal = {
   parseToolCalls,
   toolsToPrompt,
   toolCallsToText,
+  chatErrorStatus,
+  isExplicitAuthFailure,
+  signInHintForError,
 }

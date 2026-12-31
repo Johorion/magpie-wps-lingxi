@@ -20,6 +20,15 @@ Claude Code、Codex、Cursor 等任何支持 OpenAI 格式的客户端。
 
 ---
 
+## 📌 登录什么、怎么登录、存哪里、有哪些模型
+
+- **登录什么**：WPS 灵犀账号的网页会话（`wps_sid` Cookie），用于换取智点并调用客户端同款模型；不保存密码，也不登录灵犀之外的其它服务。
+- **怎么登录**：`magpie plugin login wps-lingxi`，三条路——浏览器登录（默认）、导入本机灵犀客户端登录态（Windows）、粘贴 `wps_sid` / 整段 Cookie 兜底；详见[登录与使用](#-登录与使用)。
+- **登录信息存哪里**：由 magpie 保存在配置目录（`~/.config/magpie` 或 `$XDG_CONFIG_HOME/magpie`）的 `plugin-auth.json`（权限 600，格式与 OpenCode 的 `auth.json` 相同）；本插件只保留 `wps_sid` 与 `uid` 两个键，不写额外的凭据文件。
+- **有哪些模型**：登录后取客户端 `GET /api/aioffice/v1/sessions/plans` 的 `data.models`（带倍率与推理档位，随账号/套餐变化）；未登录或目录不可用时的 11 个兜底模型：`deepseek-v4.1-flash`、`deepseek-v4-flash-0731`、`deepseek-v4-pro-0813`、`kimi-k3`、`GLM-5.3`、`GLM-5.3-Flash`、`qwen3.8_max`、`qwen3.8_flash`、`minimax_m3`、`doubao_seed_2_1_pro_260628`、`mimo-v2.6-pro`。
+
+---
+
 ## 🌟 核心特性
 
 - 🖥 **桌面客户端主通路**
@@ -39,11 +48,16 @@ Claude Code、Codex、Cursor 等任何支持 OpenAI 格式的客户端。
   用一次双标志对话完成；「体验群聊」走网页端同款流程（`cowork_web` 会话 +
   WS `user.input` → 建群 → 解散）。干净账号实测三任务一次签到全部翻转领取。
 - 📊 **智点额度 (`auth.usage`)**  
-  `GET /api/public/v1/credits/balance`：`total_balance` 为剩余，`bonus_summary.total_value/total_consumed`
-  给已用比例；钱包型账号（没有总额）也返回有限 `used`，不会从路由里消失。
+  `GET /api/public/v1/credits/balance`：`total_balance` 是全部来源剩余，接口同时按来源分桶（2027-01-01 实测字段）：
+  - **赠送智点** `bonus_credits` / `total_bonus` / `bonus_summary`：每日签到（100/200 智点，连续签到 Day7 起 200/天；批次约 31 天有效）、一次性功能任务（专家模式 200、群聊 400、客户端 800）、活动/兑换码赠送、首次购买加赠。每批带 `expire_time`。
+  - **加量包** `purchased_credits` / `total_purchased` / `purchased_summary`：仅付费订阅用户可买，1 元 = 80 智点，官方文档有效期 1 年（372 天）。
+  - **套餐智点** `total_contract`：体验版 800/月、标准版 5,000、进阶版 14,000、旗舰版 48,000，按 31 天为一周期发放。
+  - **VIP 365 智点** `total_vip_365`：接口另有这一来源的余额字段（具体有效期以官方页面为准）。
+
+  窗口口径：主窗口「智点」在**赠送 + 加量包**两桶的 `total_value`/`total_consumed` 都齐全、且没有套餐/VIP 365 余额时按真实占比显示；存在口径未知的套餐/VIP 365 余额时改用 `balance` 钱包窗口（不拿赠送桶的分母去套全部余额）；余额为 0 时明确报已用 100%。赠送/加量包/套餐/VIP 365 另以 `aside` 分来源行展示余额（不参与路由/聚合，避免重复计额度），赠送与加量包行带各自最早到期批次的 `runsOutAt`/`runsOut`。**这些来源都不是周期刷新**：套餐按月发放是新批次、签到/任务/活动是赠送批次、加量包是购买包，所以不写 `resetsAt`，只用 `runsOutAt`/`runsOut` 表达到期作废。
 - ⏳ **临时积分（快到期的那部分）**  
-  赠送批次按 `expire_time` 分档：**15 天内到期**的单独显示成「临时积分」窗口，
-  带余额和到期日（判据与 jet 插件一致；`MAGPIE_LINGXI_TEMP_DAYS` 可改天数）。
+  赠送与加量包批次按 `expire_time` 分档：**15 天内到期**的单独显示成「临时积分」窗口，
+  带余额、到期日和 `runsOutAt`/`runsOut`（判据与 jet 插件一致；`MAGPIE_LINGXI_TEMP_DAYS` 可改天数）。
   优先消耗由服务端决定，这里只负责让你看见“哪部分马上要过期”。
 - 🔄 **模型目录 (`provider.models`)**  
   只读客户端自己的 `GET /api/aioffice/v1/sessions/plans`（只取 `data.models`，带倍率与推理档位）；
@@ -87,7 +101,7 @@ Claude Code、Codex、Cursor 等任何支持 OpenAI 格式的客户端。
 | 流式帧 | ✅ | `choices[].text` / `reasoning_content` / `tool_calls` / `finish_reason`，`code != Success` 即报错 |
 | 用量 | ✅ | `usage` 原样带回；`cached_tokens` / `reasoning_tokens` 归一成 OpenAI 形状 |
 | 会话缓存 | ✅ | 按对话 ID 隔离并缓存 1 小时；缺少 ID 时每次新建 run；过期会话重建一次 |
-| 额度 | ✅ | `credits/balance`：`total_balance` + `bonus_summary` 算已用；钱包型也给有限 `used` |
+| 额度 | ✅ | `credits/balance`：`total_balance` 为全部剩余；`bonus_summary` + `purchased_summary` 齐全且无套餐/VIP 365 余额时算占比，否则用钱包窗口；分来源行展示赠送/加量包/套餐/VIP 365，最早到期批次写 `runsOutAt`/`runsOut` |
 | 签到 | ✅ | `tasks` + `tasks/{key}/claim`；已领返回 `done` |
 | 多账号 | ✅ | 按 `uid` 区分（无 uid 用 sid 尾部），不互相覆盖 |
 | 错误语义 | ✅ | `InvalidArgument` / 审核拦截 → 400；`PermissionDenied` → 403，纯文本默认尝试回退，工具请求默认保留 403 |
@@ -202,3 +216,10 @@ magpie plugin login wps-lingxi
 magpie quota wps-lingxi
 magpie accounts checkin
 ```
+
+### 登录态与错误映射
+
+- 上游 HTTP 401 保留为 401；HTTP 403 只有明确的鉴权失败（`upstreamCode` 为 `UserUnauthorized` / `Unauthorized`，或文案明确写出「登录态失效」「凭据失效」等）才映射为 401。智点不足等业务 403 保持 403，不提示「登录态失效」，也不再被改成 404。
+- `auth.usage` 的余额接口返回 401/403 时，会额外请求一次不缓存的 `account/profile` 复核登录态：只有 profile 也返回 401/403 才报 `signIn: "expired"`；profile 成功、网络错误、5xx 或响应格式异常都保留登录态（`signIn: "kept"`），错误文案中带上复核失败原因。
+- 非流式错误响应在「映射为 401 且没有明确鉴权信号」时会带 `X-Magpie-Sign-In: kept`，避免宿主把仍有登录态的账号标成失效。覆盖最外层异常、`coworkWebChat` 建会话/非流式 web 错误和 `agentChat` 非流式 body 读取；流式响应已以 200 发出，SSE 错误帧无法再设置响应头。
+- `auth.usage` 成功读取不再返回 `signIn: "kept"`：一次干净的额度读取会清除该账号旧的登录异常标记。
