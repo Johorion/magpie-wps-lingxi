@@ -211,3 +211,10 @@ magpie plugin login wps-lingxi
 magpie quota wps-lingxi
 magpie accounts checkin
 ```
+
+### 登录态与错误映射
+
+- 上游 HTTP 401 保留为 401；HTTP 403 只有明确的鉴权失败（`upstreamCode` 为 `UserUnauthorized` / `Unauthorized`，或文案明确写出「登录态失效」「凭据失效」等）才映射为 401。智点不足等业务 403 保持 403，不提示「登录态失效」，也不再被改成 404。
+- `auth.usage` 的余额接口返回 401/403 时，会额外请求一次不缓存的 `account/profile` 复核登录态：只有 profile 也返回 401/403 才报 `signIn: "expired"`；profile 成功、网络错误、5xx 或响应格式异常都保留登录态（`signIn: "kept"`），错误文案中带上复核失败原因。
+- 非流式错误响应在「映射为 401 且没有明确鉴权信号」时会带 `X-Magpie-Sign-In: kept`，避免宿主把仍有登录态的账号标成失效。覆盖最外层异常、`coworkWebChat` 建会话/非流式 web 错误和 `agentChat` 非流式 body 读取；流式响应已以 200 发出，SSE 错误帧无法再设置响应头。
+- `auth.usage` 成功读取不再返回 `signIn: "kept"`：一次干净的额度读取会清除该账号旧的登录异常标记。

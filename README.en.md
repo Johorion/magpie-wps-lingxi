@@ -211,3 +211,10 @@ View usage and check in:
 magpie quota wps-lingxi
 magpie accounts checkin
 ```
+
+### Sign-in state and error mapping
+
+- Upstream HTTP 401 stays 401. HTTP 403 is mapped to 401 only for an explicit authentication failure (`upstreamCode` is `UserUnauthorized` / `Unauthorized`, or the text explicitly says the login state/credential has expired). Business 403s such as exhausted credits keep 403, no longer show a "sign-in expired" hint, and are no longer rewritten to 404.
+- When the `auth.usage` balance endpoint returns 401/403, the plugin makes one uncached `account/profile` request to re-check the sign-in: only a profile 401/403 reports `signIn: "expired"`; a successful profile, a network error, a 5xx or a malformed profile response keeps the sign-in (`signIn: "kept"`) and includes the re-check failure in the error text.
+- Non-streaming error responses carry `X-Magpie-Sign-In: kept` when they map to 401 without an explicit authentication signal, so the host does not mark an account that is still signed in as lapsed. This covers the outer catch, `coworkWebChat` session creation / non-streaming web errors and the non-streaming body read in `agentChat`; streaming responses have already been sent as 200, so their SSE error frames cannot set response headers.
+- A successful `auth.usage` read no longer returns `signIn: "kept"`: per the host semantics, a clean usage read clears the account's old sign-in error marker.
