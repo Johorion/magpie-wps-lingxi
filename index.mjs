@@ -2823,7 +2823,20 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
           const res = await fetch(`${base}/api/public/v1/credits/balance`, { headers: basicHeaders(cookie, base) })
 
           if (res.status === 401 || res.status === 403) {
-            return { error: "登录态失效，请重新登录", signIn: "expired" }
+            // 额度接口 403 可能表示智点已用完；用不缓存的 profile 复核登录态，避免误标 lapsed。
+            try {
+              await fetchProfileForRefresh(cookie, base)
+            } catch (error) {
+              if (error?.status === 401 || error?.status === 403) {
+                return { error: "登录态失效，请重新登录", signIn: "expired" }
+              }
+              // 网络/5xx/响应格式异常不能证明 Cookie 失效：保留登录态，只上报额度查询失败。
+              return {
+                error: `智点额度查询返回 HTTP ${res.status}；登录态复核暂时失败：${error?.message || error}`,
+                signIn: "kept",
+              }
+            }
+            return { error: `智点额度查询返回 HTTP ${res.status}`, signIn: "kept" }
           }
 
           if (!res.ok) throw new Error(`Credit query failed: HTTP ${res.status}`)

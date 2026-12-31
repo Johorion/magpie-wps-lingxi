@@ -26,6 +26,27 @@ async function usageOf(balanceData) {
   }
 }
 
+// 按 URL 分别伪造余额接口与 profile 接口的状态码/响应体/网络异常。
+async function usageWithRoutes({ balance, profile }) {
+  const plugin = await WPSLingxiAuthPlugin({}, {})
+  const original = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const route = String(url).includes("/credits/balance") ? balance : profile
+    if (route?.throws) throw route.throws
+    return new Response(JSON.stringify(route?.body ?? {}), {
+      status: route?.status ?? 200,
+      headers: { "Content-Type": "application/json" },
+    })
+  }
+  try {
+    return await plugin.auth.usage(async () => ({ metadata: { cookie: FAKE_COOKIE } }))
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+const PROFILE_OK = { status: 200, body: { data: { id: "10001", name: "测试账号" } } }
+
 test("usage 有总额/已用时按真实占比上报智点窗口", async () => {
   const usage = await usageOf({ total_balance: 150, bonus_summary: { total_value: 300, total_consumed: 150 } })
   const window = usage.windows.find((w) => w.name === "智点")
@@ -59,4 +80,84 @@ test("usage 没有总额但还有智点时用 balance 钱包窗口，保留最�
   assert.equal(window.display, "120 智点")
   assert.equal(window.runsOutAt, "2099-01-01T00:00:00+08:00")
   assert.equal(window.runsOut, 40)
+})
+
+test("usage 余额 403 但 profile 复核成功：报 HTTP 403 并保留登录态", async () => {
+  const usage = await usageWithRoutes({
+    balance: { status: 403, body: { code: "QuotaExhausted", message: "智点不足" } },
+    profile: PROFILE_OK,
+  })
+  assert.match(usage.error, /HTTP 403/)
+  assert.equal(usage.signIn, "kept")
+  assert.equal(usage.windows, undefined)
+})
+
+test("usage 余额 401 但 profile 复核成功：报 HTTP 401 并保留登录态", async () => {
+  const usage = await usageWithRoutes({
+    balance: { status: 401, body: {} },
+    profile: PROFILE_OK,
+  })
+  assert.match(usage.error, /HTTP 401/)
+  assert.equal(usage.signIn, "kept")
+})
+
+test("usage 余额 401/403 且 profile 也返回 401：标记登录失效", async () => {
+  for (const status of [401, 403]) {
+    const usage = await usageWithRoutes({
+      balance: { status, body: {} },
+      profile: { status: 401, body: {} },
+    })
+    assert.equal(usage.error, "登录态失效，请重新登录")
+    assert.equal(usage.signIn, "expired")
+  }
+})
+
+test("usage 余额 403 且 profile 返回 403：标记登录失效", async () => {
+  const usage = await usageWithRoutes({
+    balance: { status: 403, body: {} },
+    profile: { status: 403, body: {} },
+  })
+  assert.equal(usage.error, "登录态失效，请重新登录")
+  assert.equal(usage.signIn, "expired")
+})
+
+test("usage 余额 401/403 且 profile 返回 5xx：暂态失败不误标登录失效", async () => {
+  for (const status of [401, 403]) {
+    const usage = await usageWithRoutes({
+      balance: { status, body: {} },
+      profile: { status: 500, body: {} },
+    })
+    assert.match(usage.error, new RegExp(`HTTP ${status}`))
+    assert.match(usage.error, /登录态复核暂时失败/)
+    assert.equal(usage.signIn, "kept")
+  }
+})
+
+test("usage 余额 403 且 profile 网络错误：暂态失败不误标登录失效", async () => {
+  const usage = await usageWithRoutes({
+    balance: { status: 403, body: {} },
+    profile: { throws: new Error("network down") },
+  })
+  assert.match(usage.error, /HTTP 403/)
+  assert.match(usage.error, /登录态复核暂时失败：network down/)
+  assert.equal(usage.signIn, "kept")
+})
+
+test("usage 余额 403 且 profile 响应缺少账号数据：暂态失败不误标登录失效", async () => {
+  const usage = await usageWithRoutes({
+    balance: { status: 403, body: {} },
+    profile: { status: 200, body: {} },
+  })
+  assert.match(usage.error, /HTTP 403/)
+  assert.match(usage.error, /登录态复核暂时失败/)
+  assert.equal(usage.signIn, "kept")
+})
+
+test("usage 余额 403 且 profile 返回 UserUnauthorized 错误码：标记登录失效", async () => {
+  const usage = await usageWithRoutes({
+    balance: { status: 403, body: {} },
+    profile: { status: 200, body: { code: "UserUnauthorized" } },
+  })
+  assert.equal(usage.error, "登录态失效，请重新登录")
+  assert.equal(usage.signIn, "expired")
 })
