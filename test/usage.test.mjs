@@ -82,6 +82,18 @@ test("usage 没有总额但还有智点时用 balance 钱包窗口，保留最�
   assert.equal(window.runsOut, 40)
 })
 
+test("usage 成功读取不返回 signIn，让宿主清除旧的登录异常标记", async () => {
+  for (const data of [
+    { total_balance: 150, bonus_summary: { total_value: 300, total_consumed: 150 } },
+    { total_balance: 0, bonus_summary: {} },
+    { total_balance: 120, bonus_summary: {} },
+  ]) {
+    const usage = await usageOf(data)
+    assert.equal(usage.signIn, undefined)
+    assert.equal("signIn" in usage, false)
+  }
+})
+
 test("usage 余额 403 但 profile 复核成功：报 HTTP 403 并保留登录态", async () => {
   const usage = await usageWithRoutes({
     balance: { status: 403, body: { code: "QuotaExhausted", message: "智点不足" } },

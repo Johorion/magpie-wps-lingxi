@@ -2926,7 +2926,6 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
             balance: `${totalBalance.toLocaleString()} 智点`,
             windows,
             until: toIso(earliestExpire),
-            signIn: "kept",
           }
         } catch (e) {
           return { error: e.message, signIn: "kept" }
