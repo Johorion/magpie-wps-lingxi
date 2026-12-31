@@ -1507,6 +1507,13 @@ function chatErrorStatus(error) {
   return status >= 500 ? status : 502
 }
 
+// X-Magpie-Sign-In 的值：只有映射为 401 且不是明确鉴权失败的错误才带 kept，
+// 避免宿主把仍有登录态的账号标成失效；403 业务限制保持原状态，不带该头。
+// 流式响应已以 200 发出，SSE 错误帧无法再补这个头。
+function signInHintForError(error) {
+  return chatErrorStatus(error) === 401 && !isExplicitAuthFailure(error) ? "kept" : ""
+}
+
 function coworkWebUnsupportedReason(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : []
   const hasToolHistory = messages.some((message) =>
@@ -1718,7 +1725,7 @@ async function coworkWebChat({ cookie, base, body, stream, requestedModel, signa
       agent_version: 2,
     })
   } catch (error) {
-    return errorResponse(error?.message || String(error), chatErrorStatus(error), chatErrorCode(error))
+    return errorResponse(error?.message || String(error), chatErrorStatus(error), chatErrorCode(error), signInHintForError(error))
   }
 
   const id = `chatcmpl-lingxi-${Date.now()}-${++coworkResponseSequence}`
@@ -1862,6 +1869,7 @@ async function coworkWebChat({ cookie, base, body, stream, requestedModel, signa
     }
   }
 
+  // 流式错误只能走 SSE error 帧：响应已以 200 发出，无法再设置 X-Magpie-Sign-In。
   if (stream) {
     const streamBody = new ReadableStream({
       async start(controller) {
@@ -1880,7 +1888,7 @@ async function coworkWebChat({ cookie, base, body, stream, requestedModel, signa
   }
 
   await done
-  if (webError) return errorResponse(webError.message, chatErrorStatus(webError), chatErrorCode(webError))
+  if (webError) return errorResponse(webError.message, chatErrorStatus(webError), chatErrorCode(webError), signInHintForError(webError))
   const { text: cleanText, calls } = parseToolCalls(content, tools)
   if (requireToolCall && !calls.length) {
     return errorResponse("cowork_web 未按要求返回有效工具调用", 502, "tool_call_protocol_error")
@@ -1941,13 +1949,14 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
       return new Response(JSON.stringify(folded), { headers: { "Content-Type": "application/json" } })
     } catch (error) {
       signal?.throwIfAborted()
-      return errorResponse(error.message, chatErrorStatus(error), chatErrorCode(error))
+      return errorResponse(error.message, chatErrorStatus(error), chatErrorCode(error), signInHintForError(error))
     }
   }
 
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let sawError = false
+  // 流式错误只能走 SSE error 帧：响应已以 200 发出，无法再设置 X-Magpie-Sign-In。
   const fail = (controller, error) => {
     if (sawError) return
     sawError = true
@@ -2935,9 +2944,11 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
             const cookie = resolveCookie(auth)
             const signal = init.signal ?? (input instanceof Request ? input.signal : undefined)
             signal?.throwIfAborted()
-            const errorResponse = (message, status = 502, code = "upstream_error") => new Response(
+            // 非流式错误响应可带 X-Magpie-Sign-In，告诉宿主这次错误对登录态意味着什么。
+            // 流式响应一旦以 200 发出，SSE 错误帧无法再改响应头（见 agentChat 的 fail）。
+            const errorResponse = (message, status = 502, code = "upstream_error", signIn = "") => new Response(
               JSON.stringify({ error: { message, type: "upstream_error", code } }),
-              { status, headers: { "Content-Type": "application/json" } }
+              { status, headers: { "Content-Type": "application/json", ...(signIn ? { "X-Magpie-Sign-In": signIn } : {}) } }
             )
 
             if (!cookie) {
@@ -2981,7 +2992,9 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               }
             } catch (error) {
               signal?.throwIfAborted()
-              return errorResponse(error?.message || String(error), chatErrorStatus(error), chatErrorCode(error))
+              const status = chatErrorStatus(error)
+              const signIn = signInHintForError(error)
+              return errorResponse(error?.message || String(error), status, chatErrorCode(error), signIn)
             }
           },
         }
@@ -3195,4 +3208,5 @@ export const _internal = {
   toolCallsToText,
   chatErrorStatus,
   isExplicitAuthFailure,
+  signInHintForError,
 }
