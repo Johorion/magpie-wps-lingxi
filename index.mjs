@@ -2853,30 +2853,60 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
           if (!creditResult.data) throw new Error("Missing upstream credit data")
           const data = creditResult.data
           const totalBalance = Number(data.total_balance ?? data.balance ?? 0)
-          const summary = data.bonus_summary || {}
-          const totalValue = Number(summary.total_value ?? 0)
-          const totalConsumed = summary.total_consumed == null ? null : Number(summary.total_consumed)
-          if (![totalBalance, totalValue].every(Number.isFinite) || totalBalance < 0 || totalValue < 0 ||
-              (totalConsumed !== null && (!Number.isFinite(totalConsumed) || totalConsumed < 0))) {
+          const bonusSummary = data.bonus_summary || {}
+          const purchasedSummary = data.purchased_summary || {}
+          const bonusItems = data.bonus_credits || bonusSummary.items || []
+          const purchasedItems = data.purchased_credits || purchasedSummary.items || []
+          const sumBalances = (items) => (Array.isArray(items) ? items : []).reduce((n, item) => {
+            const b = Number(item?.balance ?? 0)
+            return Number.isFinite(b) && b > 0 ? n + b : n
+          }, 0)
+          // 余额接口实际按来源分桶：bonus（签到/任务/活动/首购加赠）、
+          // purchased（付费加量包，购买起 372 天）、contract（订阅套餐，31 天周期）、
+          // vip_365（VIP 365）。旧实现只读 bonus_summary，会把加量包/套餐余额
+          // 算进 total_balance 却漏出分母，或完全看不到这些来源。
+          const totalBonus = data.total_bonus == null ? sumBalances(bonusItems) : Number(data.total_bonus)
+          const totalPurchased = data.total_purchased == null ? sumBalances(purchasedItems) : Number(data.total_purchased)
+          const totalContract = Number(data.total_contract ?? 0)
+          const totalVip365 = Number(data.total_vip_365 ?? 0)
+          const bonusValue = Number(bonusSummary.total_value ?? 0)
+          const purchasedValue = Number(purchasedSummary.total_value ?? 0)
+          const bonusConsumed = bonusSummary.total_consumed == null
+            ? (bonusValue === 0 ? 0 : null)
+            : Number(bonusSummary.total_consumed)
+          const purchasedConsumed = purchasedSummary.total_consumed == null
+            ? (purchasedValue === 0 ? 0 : null)
+            : Number(purchasedSummary.total_consumed)
+          if (![totalBalance, totalBonus, totalPurchased, totalContract, totalVip365, bonusValue, purchasedValue].every(Number.isFinite) ||
+              totalBalance < 0 || totalBonus < 0 || totalPurchased < 0 || totalContract < 0 || totalVip365 < 0 ||
+              bonusValue < 0 || purchasedValue < 0 ||
+              (bonusConsumed !== null && (!Number.isFinite(bonusConsumed) || bonusConsumed < 0)) ||
+              (purchasedConsumed !== null && (!Number.isFinite(purchasedConsumed) || purchasedConsumed < 0))) {
             throw new Error("Invalid upstream credit values")
           }
 
           const nowMs = Date.now()
-          const bonusItems = data.bonus_credits || data.bonus_summary?.items || []
+          const allItems = [...(Array.isArray(bonusItems) ? bonusItems : []), ...(Array.isArray(purchasedItems) ? purchasedItems : [])]
           // 路由只报告实际在最早到期时失效的批次金额，不把后续批次混进来。
-          const allExpiring = summarizeExpiring(bonusItems, nowMs, 0)
+          const allExpiring = summarizeExpiring(allItems, nowMs, 0)
           const earliestBatch = allExpiring.batches[0]
           const earliestExpire = earliestBatch?.earliest || ""
 
           // 路由页和额度面板要的是“窗口”（总额/剩余/已用/重置时间），
           // 只给 balance 字符串会被当成“剩余额度未知”。
-          // used 必须是有限数字：有总额/已用时给百分比；没有总额时归零给 100，正余额用钱包窗口。
-          const hasQuota = totalValue > 0 && totalConsumed !== null
-          const usedPct = hasQuota ? Math.max(0, Math.min(100, (totalConsumed / totalValue) * 100)) : 0
+          // used 必须是有限数字：赠送+加量包两桶的总额/已用都齐全、且没有
+          // 口径未知的套餐/VIP 365 余额时，才按真实占比给百分比；否则归零给 100
+          // （余额为 0）或用钱包窗口（正余额），避免拿赠送桶的分母去套全部余额。
+          const knownValue = bonusValue + purchasedValue
+          const knownConsumed = (bonusConsumed ?? 0) + (purchasedConsumed ?? 0)
+          const hasQuota = knownValue > 0 && bonusConsumed !== null && purchasedConsumed !== null &&
+            totalContract <= 0 && totalVip365 <= 0 &&
+            (totalBonus <= 0 || bonusValue > 0) && (totalPurchased <= 0 || purchasedValue > 0)
+          const usedPct = hasQuota ? Math.max(0, Math.min(100, (knownConsumed / knownValue) * 100)) : 0
 
-          // 临时积分：15 天内到期的赠送批次（与 jet 插件同一判据）。
+          // 临时积分：15 天内到期的赠送/加量包批次（与 jet 插件同一判据）。
           // 不同到期日分开显示；这些额度已包含在总智点里，只作展示避免重复路由。
-          const expiring = summarizeExpiring(bonusItems, nowMs)
+          const expiring = summarizeExpiring(allItems, nowMs)
 
           const windows = []
           for (const batch of expiring.batches) {
@@ -2885,6 +2915,8 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               display: `${batch.balance.toLocaleString()} 智点 · ${creditDateLabel(batch.earliest)} 到期`,
               unit: "智点",
               aside: true,
+              runsOutAt: toIso(batch.earliest),
+              runsOut: batch.balance,
             })
           }
           // 有总额/已用时是占比窗口；没有总额时是钱包，必须用 balance 表示，
@@ -2893,9 +2925,9 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
             ? {
                 name: "智点",
                 used: usedPct,
-                amount: totalConsumed,
-                limit: totalValue,
-                display: `${totalBalance.toLocaleString()} / ${totalValue.toLocaleString()} 智点`,
+                amount: knownConsumed,
+                limit: knownValue,
+                display: `${totalBalance.toLocaleString()} / ${knownValue.toLocaleString()} 智点`,
                 unit: "智点",
               }
             : totalBalance <= 0
@@ -2919,6 +2951,56 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
             creditWindow.runsOut = Math.min(earliestBatch.balance, totalBalance)
           }
           windows.push(creditWindow)
+
+          // 分来源余额行（aside，只展示，不参与路由/聚合，避免重复计额度）。
+          // 这些行都有真实余额字段作依据；套餐/VIP 365 的到期时间接口没有给出，
+          // 不编造时间字段。
+          const bonusBatches = summarizeExpiring(bonusItems, nowMs, 0)
+          if (totalBonus > 0) {
+            const row = {
+              name: "赠送智点",
+              display: `${totalBonus.toLocaleString()} 智点（签到/任务/活动等赠送）`,
+              unit: "智点",
+              aside: true,
+            }
+            const batch = bonusBatches.batches[0]
+            if (batch) {
+              row.runsOutAt = toIso(batch.earliest)
+              row.runsOut = Math.min(batch.balance, totalBonus)
+            }
+            windows.push(row)
+          }
+          const purchasedBatches = summarizeExpiring(purchasedItems, nowMs, 0)
+          if (totalPurchased > 0) {
+            const row = {
+              name: "加量包",
+              display: `${totalPurchased.toLocaleString()} 智点（付费加量包，购买起 372 天有效）`,
+              unit: "智点",
+              aside: true,
+            }
+            const batch = purchasedBatches.batches[0]
+            if (batch) {
+              row.runsOutAt = toIso(batch.earliest)
+              row.runsOut = Math.min(batch.balance, totalPurchased)
+            }
+            windows.push(row)
+          }
+          if (totalContract > 0) {
+            windows.push({
+              name: "套餐智点",
+              display: `${totalContract.toLocaleString()} 智点（订阅套餐按 31 天周期发放）`,
+              unit: "智点",
+              aside: true,
+            })
+          }
+          if (totalVip365 > 0) {
+            windows.push({
+              name: "VIP 365 智点",
+              display: `${totalVip365.toLocaleString()} 智点`,
+              unit: "智点",
+              aside: true,
+            })
+          }
 
           return {
             plan: "WPS 灵犀",

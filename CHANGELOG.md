@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- 智点额度按接口实际来源分桶：读取 `purchased_credits` / `purchased_summary` / `total_purchased`、`total_contract`、`total_vip_365`，不再只读赠送桶。主窗口「智点」在赠送 + 加量包口径齐全且无套餐/VIP 365 余额时按两桶合计的 `total_value`/`total_consumed` 计算占比；存在口径未知的套餐/VIP 365 余额时改用钱包余额窗口，避免用赠送桶分母误算全部余额。
+- 新增 `aside` 分来源余额行「赠送智点」「加量包」「套餐智点」「VIP 365 智点」（只展示、不参与路由/聚合）；赠送/加量包行带各自最早到期批次的 `runsOutAt`/`runsOut`。15 天内到期的「临时积分」行也带 `runsOutAt`/`runsOut`；到期作废不用 `resetsAt`。
+- 补充多桶口径、套餐/VIP 365 钱包回退与临时积分到期金额测试；README 增加智点来源组合说明。
+
 ## 0.3.9 — 2026-12-04
 
 - 修复 #29：任务列表及领取接口的权限拒绝不再标记登录过期，保留 PermissionDenied、40301 和上游错误文本。
